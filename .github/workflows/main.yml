@@ -45,6 +45,7 @@ jobs:
     name: macOS app (Apple Silicon)
     runs-on: macos-latest
     needs: build
+    # Run on every push (branch or tag) and manual runs; skip only on pull requests.
     if: github.event_name != 'pull_request'
     steps:
       - uses: actions/checkout@v4
@@ -92,6 +93,8 @@ jobs:
     name: Attach to release
     runs-on: ubuntu-latest
     needs: package
+    # Tag push (v*) -> release named after the tag.
+    # Push to main/master or manual run -> rolling "latest" release.
     if: github.event_name != 'pull_request'
     permissions:
       contents: write
