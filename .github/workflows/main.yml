@@ -1,0 +1,127 @@
+name: Build
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Typecheck + bundle
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Cache Electron binary
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/electron
+          key: electron-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build (tsc + vite + server + runtime)
+        run: npm run build
+
+      - name: Upload web + server build
+        uses: actions/upload-artifact@v4
+        with:
+          name: mame-inventory-build
+          path: |
+            dist/
+            build/
+          retention-days: 14
+
+  package:
+    name: macOS app (Apple Silicon)
+    runs-on: macos-latest
+    needs: build
+    if: github.event_name != 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Cache Electron binary
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/electron
+          key: electron-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build app
+        run: npm run build
+
+      - name: Package .app (arm64, unsigned)
+        run: |
+          rm -rf release/mac-arm64
+          npx electron-builder --mac dir --arm64 -c.mac.identity=null
+
+      - name: Ad-hoc codesign
+        run: |
+          codesign --force --deep -s - "release/mac-arm64/Mame Inventory.app"
+          codesign --verify --deep "release/mac-arm64/Mame Inventory.app"
+
+      - name: Zip app (keeps symlinks)
+        run: |
+          (cd release/mac-arm64 && zip -r -y -9 -q ../../mame-mac.zip "Mame Inventory.app")
+          ls -l mame-mac.zip
+
+      - name: Upload macOS app
+        uses: actions/upload-artifact@v4
+        with:
+          name: mame-mac-app
+          path: mame-mac.zip
+          retention-days: 30
+
+  release:
+    name: Attach to release
+    runs-on: ubuntu-latest
+    needs: package
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: mame-mac-app
+          path: app
+
+      - name: Pick release tag
+        id: tag
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "rolling=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=latest" >> "$GITHUB_OUTPUT"
+            echo "rolling=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Reset rolling release
+        if: steps.tag.outputs.rolling == 'true'
+        run: gh release delete latest --cleanup-tag -y --repo "$GITHUB_REPOSITORY" || true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.name }}
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ steps.tag.outputs.rolling == 'true' }}
+          fail_on_unmatched_files: true
+          files: app/mame-mac.zip
